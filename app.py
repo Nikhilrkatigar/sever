@@ -33,15 +33,21 @@ app = Flask(__name__)
 ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
 # Old builds shipped this placeholder, so it must never unlock the admin API.
 _PLACEHOLDER_KEY = "change-this-secret-key-before-deploy"
+# A second admin key that needs no Render access, stored only as its SHA-256
+# (safe in a public repo: the key is 256 random bits). Written by
+# tools/new_admin_key.py on the admin PC, which keeps the key itself.
+ADMIN_KEY_SHA256 = "034bfc057267a71c59a4e2bf14e82a64d080506db2147bc5e95a974bea6dc02b"
 _DB_READY = False
 _DB_MESSAGE = "not checked"
 
 
 def _admin_auth():
     """Return True if the request carries the correct admin key."""
-    if not ADMIN_KEY or ADMIN_KEY == _PLACEHOLDER_KEY:
-        return False
-    return hmac.compare_digest(request.headers.get("X-Admin-Key", "").encode(), ADMIN_KEY.encode())
+    got = request.headers.get("X-Admin-Key", "")
+    if ADMIN_KEY and ADMIN_KEY != _PLACEHOLDER_KEY and hmac.compare_digest(got.encode(), ADMIN_KEY.encode()):
+        return True
+    return (len(ADMIN_KEY_SHA256) == 64 and len(got) >= 32
+            and hmac.compare_digest(hashlib.sha256(got.encode()).hexdigest(), ADMIN_KEY_SHA256))
 
 
 def _initialize_db() -> bool:
