@@ -10,48 +10,106 @@ Endpoints:
     POST /admin/revoke      — revoke a license immediately
     POST /admin/restore     — re-activate a revoked license
     GET  /admin/list        — list all licenses (for your own dashboard)
+    GET  /release/latest    — newest app update (signed; see tools/release.py)
+    GET  /release/<v>/chunk/<n>   — download one 4 MB part of it
+    POST /admin/release/start, PUT .../chunk/<n>, POST .../finish — publish one
 
 Admin endpoints require the X-Admin-Key header matching ADMIN_KEY below.
 """
 
-import os, datetime
-from flask import Flask, request, jsonify
+import os, datetime, hashlib, hmac
+from flask import Flask, Response, request, jsonify
+from pymongo.errors import PyMongoError
 from db import (
     init_db, get_license, upsert_license, set_active, set_machine_id,
-    extend_license, touch_last_seen, list_licenses,
+    extend_license, touch_last_seen, touch_session_open, touch_session_close,
+    list_licenses, database_status, release_start, release_put_chunk, release_get_chunk,
+    release_get, release_go_live, release_live, today_ist,
 )
 
 app = Flask(__name__)
 
 # ── Change this to a long random secret before deploying ──────────
-ADMIN_KEY = os.environ.get("ADMIN_KEY", "change-this-secret-key-before-deploy")
+ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
+# Old builds shipped this placeholder, so it must never unlock the admin API.
+_PLACEHOLDER_KEY = "change-this-secret-key-before-deploy"
+_DB_READY = False
+_DB_MESSAGE = "not checked"
 
 
 def _admin_auth():
     """Return True if the request carries the correct admin key."""
-    return request.headers.get("X-Admin-Key", "") == ADMIN_KEY
+    if not ADMIN_KEY or ADMIN_KEY == _PLACEHOLDER_KEY:
+        return False
+    return hmac.compare_digest(request.headers.get("X-Admin-Key", "").encode(), ADMIN_KEY.encode())
 
 
-# ─────────────────────────────────────────────────────────────────
-# Health check — browser-friendly status page
-# ─────────────────────────────────────────────────────────────────
+def _initialize_db() -> bool:
+    """Initialize indexes without letting database config crash web startup."""
+    global _DB_READY, _DB_MESSAGE
+
+    ok, message = database_status()
+    if not ok:
+        _DB_READY = False
+        _DB_MESSAGE = message
+        return False
+
+    try:
+        init_db()
+    except Exception as exc:
+        _DB_READY = False
+        _DB_MESSAGE = str(exc)
+        return False
+
+    _DB_READY = True
+    _DB_MESSAGE = "ok"
+    return True
+
+
+def _require_db():
+    """Return a Flask response if MongoDB is not ready, otherwise None."""
+    if _DB_READY or _initialize_db():
+        return None
+    return jsonify({
+        "error": "database_unavailable",
+        "message": _DB_MESSAGE,
+    }), 503
+
+
+def _mark_db_unavailable(exc):
+    global _DB_READY, _DB_MESSAGE
+    _DB_READY = False
+    _DB_MESSAGE = str(exc)
+
+
+@app.errorhandler(PyMongoError)
+def _handle_mongo_error(exc):
+    _mark_db_unavailable(exc)
+    return jsonify({
+        "error": "database_unavailable",
+        "message": _DB_MESSAGE,
+    }), 503
+
 
 @app.route("/", methods=["GET"])
-def index():
-    return (
-        "<html><body style='font-family:sans-serif;padding:40px'>"
-        "<h2>&#x2705; Bank Audit License Server</h2>"
-        "<p>Server is <strong>online</strong>.</p>"
-        "<ul>"
-        "<li><code>POST /validate</code> — client license check</li>"
-        "<li><code>POST /admin/register</code> — register license</li>"
-        "<li><code>POST /admin/revoke</code> — revoke license</li>"
-        "<li><code>POST /admin/restore</code> — restore license</li>"
-        "<li><code>POST /admin/extend</code> — extend license</li>"
-        "<li><code>GET  /admin/list</code> — list all licenses</li>"
-        "</ul>"
-        "</body></html>"
-    ), 200
+def health_check():
+    """Lightweight Render health check route."""
+    return jsonify({
+        "ok": True,
+        "service": "bank-audit-license-server",
+        "database": "ok" if _DB_READY else "unavailable",
+    }), 200
+
+
+@app.route("/health", methods=["GET"])
+def health_detail():
+    """Detailed health route for manual checks."""
+    return jsonify({
+        "ok": True,
+        "service": "bank-audit-license-server",
+        "database": "ok" if _DB_READY else "unavailable",
+        "database_message": _DB_MESSAGE,
+    }), 200
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -67,6 +125,10 @@ def validate():
 
     if not username or not code:
         return jsonify({"valid": False, "reason": "missing_fields"}), 400
+
+    db_error = _require_db()
+    if db_error:
+        return db_error
 
     record = get_license(code)
 
@@ -89,7 +151,7 @@ def validate():
         record["machine_id"] = machine_id
 
     expiry = datetime.date.fromisoformat(record["expiry"])
-    today = datetime.date.today()
+    today = today_ist()
 
     if today > expiry:
         days_ago = (today - expiry).days
@@ -134,6 +196,10 @@ def admin_register():
     except ValueError:
         return jsonify({"error": "expiry must be YYYY-MM-DD"}), 400
 
+    db_error = _require_db()
+    if db_error:
+        return db_error
+
     upsert_license(username, code, expiry, machine_id)
     return jsonify({"ok": True, "message": f"License registered for {username}, expires {expiry}"}), 200
 
@@ -155,6 +221,10 @@ def admin_extend():
     except ValueError:
         return jsonify({"error": "new_expiry must be YYYY-MM-DD"}), 400
 
+    db_error = _require_db()
+    if db_error:
+        return db_error
+
     record = get_license(code)
     if record is None:
         return jsonify({"error": "license not found"}), 404
@@ -173,6 +243,10 @@ def admin_revoke():
 
     if not code:
         return jsonify({"error": "missing field: code"}), 400
+
+    db_error = _require_db()
+    if db_error:
+        return db_error
 
     record = get_license(code)
     if record is None:
@@ -193,6 +267,10 @@ def admin_restore():
     if not code:
         return jsonify({"error": "missing field: code"}), 400
 
+    db_error = _require_db()
+    if db_error:
+        return db_error
+
     record = get_license(code)
     if record is None:
         return jsonify({"error": "license not found"}), 404
@@ -206,14 +284,141 @@ def admin_list():
     """Return all license records."""
     if not _admin_auth():
         return jsonify({"error": "unauthorized"}), 401
+    db_error = _require_db()
+    if db_error:
+        return db_error
     return jsonify(list_licenses()), 200
+
+
+# ─────────────────────────────────────────────────────────────────
+# Session tracking endpoints — called by the desktop app on open/close
+# ─────────────────────────────────────────────────────────────────
+
+@app.route("/session/open", methods=["POST"])
+def session_open():
+    """Desktop app calls this when the user opens the app."""
+    data = request.get_json(force=True, silent=True) or {}
+    code = str(data.get("code", "")).strip()
+    if not code:
+        return jsonify({"ok": False, "reason": "missing_code"}), 400
+    db_error = _require_db()
+    if db_error:
+        return db_error
+    record = get_license(code)
+    if record is None:
+        return jsonify({"ok": False, "reason": "not_registered"}), 200
+    touch_session_open(code)
+    return jsonify({"ok": True}), 200
+
+
+@app.route("/session/close", methods=["POST"])
+def session_close():
+    """Desktop app calls this when the user closes the app."""
+    data = request.get_json(force=True, silent=True) or {}
+    code = str(data.get("code", "")).strip()
+    duration_seconds = int(data.get("duration_seconds", 0) or 0)
+    if not code:
+        return jsonify({"ok": False, "reason": "missing_code"}), 400
+    db_error = _require_db()
+    if db_error:
+        return db_error
+    record = get_license(code)
+    if record is None:
+        return jsonify({"ok": False, "reason": "not_registered"}), 200
+    touch_session_close(code, duration_seconds)
+    return jsonify({"ok": True}), 200
+
+
+# ─────────────────────────────────────────────────────────────────
+# App updates — published by tools/release.py, installed from Profile
+# ─────────────────────────────────────────────────────────────────
+# The server only stores and serves the package. Clients check the Ed25519
+# signature (key held by the publisher, never by this server) and the SHA-256
+# before installing, so a leaked ADMIN_KEY cannot push code to anyone.
+
+_MAX_CHUNK = 8 * 1024 * 1024
+
+
+@app.route("/release/latest", methods=["GET"])
+def release_latest():
+    db_error = _require_db()
+    if db_error:
+        return db_error
+    return jsonify(release_live() or {}), 200
+
+
+@app.route("/release/<version>/chunk/<int:n>", methods=["GET"])
+def release_chunk(version, n):
+    db_error = _require_db()
+    if db_error:
+        return db_error
+    data = release_get_chunk(version, n)
+    if data is None:
+        return jsonify({"error": "not found"}), 404
+    return Response(data, mimetype="application/octet-stream")
+
+
+@app.route("/admin/release/start", methods=["POST"])
+def admin_release_start():
+    if not _admin_auth():
+        return jsonify({"error": "unauthorized"}), 401
+    data = request.get_json(force=True, silent=True) or {}
+    fields = ("version", "notes", "size", "sha256", "signature", "chunks")
+    if any(k not in data for k in fields):
+        return jsonify({"error": f"missing fields: {', '.join(fields)} required"}), 400
+    db_error = _require_db()
+    if db_error:
+        return db_error
+    release_start({k: data[k] for k in (*fields, "full") if k in data})
+    return jsonify({"ok": True}), 200
+
+
+@app.route("/admin/release/<version>/chunk/<int:n>", methods=["PUT"])
+def admin_release_chunk(version, n):
+    if not _admin_auth():
+        return jsonify({"error": "unauthorized"}), 401
+    body = request.get_data()
+    if not body or len(body) > _MAX_CHUNK:
+        return jsonify({"error": "chunk must be 1 byte to 8 MB"}), 400
+    db_error = _require_db()
+    if db_error:
+        return db_error
+    if not release_get(version):
+        return jsonify({"error": "start the release first"}), 404
+    release_put_chunk(version, n, body)
+    return jsonify({"ok": True}), 200
+
+
+@app.route("/admin/release/<version>/finish", methods=["POST"])
+def admin_release_finish(version):
+    """Check every part arrived intact, then make this the version clients see."""
+    if not _admin_auth():
+        return jsonify({"error": "unauthorized"}), 401
+    db_error = _require_db()
+    if db_error:
+        return db_error
+    meta = release_get(version)
+    if not meta:
+        return jsonify({"error": "unknown release"}), 404
+    digest, size = hashlib.sha256(), 0
+    for n in range(int(meta["chunks"])):
+        part = release_get_chunk(version, n)
+        if part is None:
+            return jsonify({"error": f"part {n} missing"}), 400
+        digest.update(part)
+        size += len(part)
+    if size != int(meta["size"]) or digest.hexdigest() != meta["sha256"]:
+        return jsonify({"error": "upload corrupted - publish again"}), 400
+    release_go_live(version)
+    return jsonify({"ok": True, "message": f"v{version} is live"}), 200
 
 
 # ─────────────────────────────────────────────────────────────────
 # Startup
 # ─────────────────────────────────────────────────────────────────
 
-init_db()
+_initialize_db()
 
 if __name__ == "__main__":
-    app.run(debug=False, port=5000)
+    port = int(os.environ.get("PORT", "5000"))
+    app.run(debug=False, host="0.0.0.0", port=port)
